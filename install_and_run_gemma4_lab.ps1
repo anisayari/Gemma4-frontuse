@@ -1,5 +1,3 @@
-$ErrorActionPreference = "Stop"
-
 param(
     [switch]$InstallOnly,
     [switch]$SkipModelDownloads,
@@ -11,6 +9,7 @@ param(
     [string]$WslDistro = "Ubuntu"
 )
 
+$ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $venvPython = Join-Path $root ".venv\Scripts\python.exe"
 $webDir = Join-Path $root "web"
@@ -36,10 +35,10 @@ function Require-Command {
 }
 
 function Invoke-VenvPython {
-    param([string[]]$Args)
-    & $venvPython @Args
+    param([string[]]$Arguments)
+    & $venvPython @Arguments
     if ($LASTEXITCODE -ne 0) {
-        throw "Python command failed: $($Args -join ' ')"
+        throw "Python command failed: $($Arguments -join ' ')"
     }
 }
 
@@ -162,25 +161,11 @@ function Prefetch-Models {
     Invoke-VenvPython $prefetchArgs
 }
 
-function Stop-ExistingLab {
-    param([int]$Port = 8000)
-
-    $connections = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
-    if (-not $connections) {
-        return
-    }
-
-    foreach ($processId in ($connections | Select-Object -ExpandProperty OwningProcess -Unique)) {
-        try {
-            Stop-Process -Id $processId -Force -ErrorAction Stop
-        }
-        catch {
-        }
-    }
-}
-
 Push-Location $root
 try {
+    if (-not $InstallOnly -and (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue)) {
+        throw "Port 8000 is in use. Close the other server or choose -InstallOnly."
+    }
     Require-Command npm
     if (-not $SkipWSLNVFP4) {
         Require-Command wsl
@@ -198,8 +183,8 @@ try {
     }
 
     Write-Step "Launching Gemma 4 Lab on http://127.0.0.1:8000"
-    Stop-ExistingLab -Port 8000
-    & $venvPython -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
+    $env:GEMMA4_VLLM_WSL_DISTRO = $WslDistro
+    Invoke-VenvPython @("-m", "uvicorn", "backend.app:app", "--host", "127.0.0.1", "--port", "8000")
 }
 finally {
     Pop-Location

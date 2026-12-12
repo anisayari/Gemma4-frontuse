@@ -44,6 +44,9 @@ from pydantic import BaseModel, ValidationError
 from transformers import AutoModelForMultimodalLM, AutoProcessor, TextIteratorStreamer
 
 
+from backend.runtime_guard import quote_wsl_path, read_text_tail, require_free_port, stop_wsl_child
+
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 DIST_DIR = BASE_DIR / "web" / "dist"
 CACHE_DIR = Path(os.getenv("HF_HOME", BASE_DIR / ".hf-cache"))
@@ -741,135 +744,9 @@ def to_wsl_path(path: Path) -> str:
     return normalized
 
 
-def read_text_tail(path: Path, *, max_chars: int = 2400) -> str:
-    if not path.exists():
-        return ""
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    return text[-max_chars:].strip()
-
-
-def expand_wsl_home(path: str) -> str:
-    normalized = path.strip()
-    if normalized.startswith("~/"):
-        return "${HOME}/" + normalized[2:]
-    return normalized
-
-
-def bash_double_quote(value: str) -> str:
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
 def hf_cache_repo_dir(repo_id: str, *, use_hub: bool = False) -> Path:
     cache_root = CACHE_DIR / "hub" if use_hub else CACHE_DIR
     return cache_root / f"models--{repo_id.replace('/', '--')}"
-
-
-def get_listening_pids_for_port(port: int) -> set[int]:
-    try:
-        result = subprocess.run(
-            ["netstat", "-ano", "-p", "tcp"],
-            cwd=str(BASE_DIR),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-    except Exception:
-        logger.exception("Failed to inspect TCP listeners for port=%s", port)
-        return set()
-
-    stdout_text = result.stdout if isinstance(result.stdout, str) else ""
-    pids: set[int] = set()
-    needle = f":{port}"
-    for line in stdout_text.splitlines():
-        if needle not in line or "LISTENING" not in line:
-            continue
-        parts = line.split()
-        if len(parts) < 5:
-            continue
-        local_address = parts[1]
-        state = parts[3]
-        pid_text = parts[4]
-        if not local_address.endswith(needle) or state != "LISTENING":
-            continue
-        try:
-            pids.add(int(pid_text))
-        except ValueError:
-            continue
-    return pids
-
-
-def get_llama_server_process_ids() -> set[int]:
-    script = """
-$items = Get-CimInstance Win32_Process -Filter "name = 'llama-server.exe'" |
-  Select-Object ProcessId, CommandLine
-$items | ConvertTo-Json -Compress
-"""
-    try:
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", script],
-            cwd=str(BASE_DIR),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
-        )
-    except Exception:
-        logger.exception("Failed to inspect llama-server processes")
-        return set()
-
-    stdout_text = result.stdout if isinstance(result.stdout, str) else ""
-    if not stdout_text.strip():
-        return set()
-
-    try:
-        payload = json.loads(stdout_text)
-    except json.JSONDecodeError:
-        logger.warning("Unable to parse llama-server process snapshot: %s", stdout_text[:400])
-        return set()
-
-    if isinstance(payload, dict):
-        payload = [payload]
-    if not isinstance(payload, list):
-        return set()
-
-    runtime_bin = str(LLAMA_SERVER_BIN).lower()
-    runtime_port = f"--port {LLAMA_SERVER_PORT}"
-    pids: set[int] = set()
-
-    for item in payload:
-        if not isinstance(item, dict):
-            continue
-        command_line = str(item.get("CommandLine") or "")
-        if not command_line:
-            continue
-        lowered = command_line.lower()
-        if runtime_bin not in lowered and runtime_port not in lowered:
-            continue
-        process_id = item.get("ProcessId")
-        if isinstance(process_id, int):
-            pids.add(process_id)
-    return pids
-
-
-def kill_process_ids(pids: set[int], *, exclude_pid: int | None = None) -> None:
-    for pid in sorted(pids):
-        if exclude_pid is not None and pid == exclude_pid:
-            continue
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                cwd=str(BASE_DIR),
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=15,
-            )
-        except Exception:
-            logger.exception("Failed to terminate stale process pid=%s", pid)
 
 
 def ensure_llama_cpp_repo_cache(repo_id: str) -> None:
@@ -1469,23 +1346,6 @@ class LlamaCppServerRuntime:
         self._process_lock = threading.Lock()
         self._current_model_key: str | None = None
         self._current_quantization_key: str | None = None
-        try:
-            self._cleanup_stale_processes()
-        except Exception:
-            logger.exception("Initial llama.cpp stale process cleanup failed")
-
-    def _cleanup_stale_processes(self, *, exclude_pid: int | None = None) -> None:
-        candidate_pids = get_listening_pids_for_port(LLAMA_SERVER_PORT) | get_llama_server_process_ids()
-        if exclude_pid is not None:
-            candidate_pids.discard(exclude_pid)
-        if not candidate_pids:
-            return
-        logger.warning(
-            "Cleaning stale llama.cpp processes pids=%s port=%s",
-            sorted(candidate_pids),
-            LLAMA_SERVER_PORT,
-        )
-        kill_process_ids(candidate_pids, exclude_pid=exclude_pid)
 
     @property
     def is_loaded(self) -> bool:
@@ -1511,7 +1371,6 @@ class LlamaCppServerRuntime:
             self._current_quantization_key = None
 
         if process is None:
-            self._cleanup_stale_processes()
             log_runtime_memory_snapshot("llama.cpp-unload-no-tracked-process")
             return
 
@@ -1525,7 +1384,6 @@ class LlamaCppServerRuntime:
                 process.kill()
                 process.wait(timeout=5)
 
-        self._cleanup_stale_processes()
         log_runtime_memory_snapshot("llama.cpp-unload-finished")
 
     def _runtime_hf_label(self, quantization_spec: dict) -> str:
@@ -1625,7 +1483,7 @@ class LlamaCppServerRuntime:
             f"llama.cpp-load-before-unload:{spec['key']}:{quantization_spec['key']}"
         )
         self.unload()
-        self._cleanup_stale_processes()
+        require_free_port(LLAMA_SERVER_HOST, LLAMA_SERVER_PORT)
         command = self._build_command(spec, quantization_spec)
         logger.info(
             "Launching llama.cpp model key=%s quantization=%s command=%s",
@@ -1937,25 +1795,6 @@ class WslVllmServerRuntime:
             and self._current_quantization_key == quantization_key
         )
 
-    def _cleanup_wsl_processes(self) -> None:
-        cleanup_script = (
-            "pkill -f 'benchmark_nvfp4_vllm.py' >/dev/null 2>&1 || true; "
-            "pkill -f 'vllm serve nvidia/Gemma-4-31B-IT-NVFP4' >/dev/null 2>&1 || true; "
-            f"pkill -f '--port {WSL_VLLM_PORT}' >/dev/null 2>&1 || true; "
-            "pkill -f 'VLLM::EngineCore' >/dev/null 2>&1 || true"
-        )
-        try:
-            subprocess.run(
-                ["wsl", "-d", WSL_VLLM_DISTRO, "bash", "-lc", cleanup_script],
-                cwd=str(BASE_DIR),
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-        except Exception:
-            logger.exception("WSL vLLM cleanup command failed")
-
     def unload(self) -> None:
         with self._process_lock:
             process = self._process
@@ -1963,15 +1802,8 @@ class WslVllmServerRuntime:
             self._current_model_key = None
             self._current_quantization_key = None
 
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=10)
-
-        self._cleanup_wsl_processes()
+        if process is not None:
+            stop_wsl_child(process)
 
     def _build_command(self, spec: dict) -> list[str]:
         if spec["key"] != "31b-nvfp4":
@@ -1980,7 +1812,7 @@ class WslVllmServerRuntime:
                 detail=f"{spec['label']} does not have a configured WSL vLLM runtime.",
             )
 
-        log_path_wsl = shlex.quote(to_wsl_path(WSL_VLLM_LOG_PATH))
+        guard = shlex.quote(to_wsl_path(BASE_DIR / "backend" / "runtime_guard.py"))
         model_id = shlex.quote(spec["hf_model_id"])
         serve_command = " ".join(
             [
@@ -2011,10 +1843,10 @@ class WslVllmServerRuntime:
         )
         bash_command = (
             "set -euo pipefail; "
-            f"source {bash_double_quote(expand_wsl_home(WSL_VLLM_ACTIVATE))}; "
+            f"source {quote_wsl_path(WSL_VLLM_ACTIVATE)}; "
             "export VLLM_NVFP4_GEMM_BACKEND=cutlass; "
             "export VLLM_WORKER_MULTIPROC_METHOD=spawn; "
-            f"{serve_command} >> {log_path_wsl} 2>&1"
+            f"exec python {guard} {WSL_VLLM_PORT} {serve_command}"
         )
         return ["wsl", "-d", WSL_VLLM_DISTRO, "bash", "-lc", bash_command]
 
@@ -2102,8 +1934,8 @@ class WslVllmServerRuntime:
 
         emit(12, "Preparing the WSL vLLM runtime...")
         self.unload()
-        emit(24, "Cleaning stale WSL vLLM processes...")
-        self._cleanup_wsl_processes()
+        emit(24, "Checking the WSL vLLM server port...")
+        require_free_port(WSL_VLLM_HOST, WSL_VLLM_PORT)
         command = self._build_command(spec)
         emit(36, "Launching the NVIDIA NVFP4 server inside WSL...")
 
@@ -2111,6 +1943,7 @@ class WslVllmServerRuntime:
             process = subprocess.Popen(
                 command,
                 cwd=str(BASE_DIR),
+                stdin=subprocess.PIPE,
                 stdout=log_file,
                 stderr=log_file,
                 text=True,
@@ -2119,10 +1952,16 @@ class WslVllmServerRuntime:
 
         with self._process_lock:
             self._process = process
-            self._current_model_key = spec["key"]
-            self._current_quantization_key = quantization_spec["key"]
-
-        self._wait_until_ready(progress_callback=emit)
+        try:
+            self._wait_until_ready(progress_callback=emit)
+            with self._process_lock:
+                if self._process is not process or process.poll() is not None:
+                    raise RuntimeError("WSL vLLM exited during startup.")
+                self._current_model_key = spec["key"]
+                self._current_quantization_key = quantization_spec["key"]
+        except Exception:
+            self.unload()
+            raise
         emit(100, f"{spec['label']} is ready in {quantization_spec['label']}.")
 
     def _request_json(self, path: str, payload: dict) -> dict:
@@ -2654,6 +2493,12 @@ class GemmaService:
                 ),
             )
 
+    def stop_external_runtimes(self) -> None:
+        try:
+            self._llama_cpp_runtime.unload()
+        finally:
+            self._wsl_vllm_runtime.unload()
+
     def _unload_current_model(self) -> None:
         logger.info(
             "Unloading current model runtime_family=%s model_key=%s quantization=%s",
@@ -2661,8 +2506,7 @@ class GemmaService:
             self._current_model_key,
             self._current_quantization_key,
         )
-        self._llama_cpp_runtime.unload()
-        self._wsl_vllm_runtime.unload()
+        self.stop_external_runtimes()
         self._processor = None
         self._model = None
         self._current_model_key = None
@@ -3528,9 +3372,11 @@ def decode_history(history_json: str) -> list[HistoryTurn]:
 
     try:
         raw_history = json.loads(history_json)
+        if not isinstance(raw_history, list):
+            raise HTTPException(status_code=400, detail="History must be a JSON array.")
         return [HistoryTurn.model_validate(item) for item in raw_history]
     except (json.JSONDecodeError, ValidationError) as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid history payload: {exc}") from exc
+        raise HTTPException(status_code=400, detail="Invalid history payload.") from exc
 
 
 def load_image_bytes(data: bytes) -> Image.Image:
@@ -4431,6 +4277,11 @@ def on_startup() -> None:
         LOCAL_FILES_ONLY,
         DEFAULT_TTS_VOICE,
     )
+
+
+@app.on_event("shutdown")
+def on_shutdown() -> None:
+    service.stop_external_runtimes()
 
 
 @app.exception_handler(Exception)

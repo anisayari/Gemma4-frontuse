@@ -28,7 +28,7 @@ What it does:
 
 - creates or reuses `.venv`
 - installs Python packages from `requirements-lab.txt`
-- runs `npm ci` and `npm run build` in [web/package.json](C:/Users/Anis AYARI/Desktop/projects/gemma4-test/web/package.json)
+- runs `npm ci` and `npm run build` in [web/package.json](./web/package.json)
 - installs the pinned Windows CUDA `llama.cpp` binaries if `tools/llama.cpp/bin` is missing
 - prepares `~/vllm-gemma4` inside `WSL Ubuntu` for `nvidia/Gemma-4-31B-IT-NVFP4`
 - predownloads BF16 Gemma 4, GGUF quantized checkpoints, the NVIDIA `NVFP4` checkpoint, and the default Piper voice
@@ -48,7 +48,7 @@ Once the environment is already installed, the fast path is:
 .\run_gemma4_lab.ps1
 ```
 
-That script rebuilds the frontend, stops any previous process already bound to port `8000`, and starts the FastAPI app.
+The launcher checks port `8000`, rebuilds the frontend and starts FastAPI. If the port is occupied, close your previous lab with Ctrl+C in its terminal before restarting. The lab only stops runtimes it launched. See [process and port checks](./SETUP.md#memory-and-process-notes) for the model servers.
 
 ### Install only
 

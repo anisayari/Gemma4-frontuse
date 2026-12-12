@@ -94,7 +94,7 @@ Important:
 - rotating backend log file
 - dedicated `llama.cpp` log
 - dedicated `WSL vLLM` log
-- stale process cleanup for local runtimes
+- shutdown of tracked local runtimes
 - safer relaunch script for the lab
 
 ## Important Runtime Mapping
@@ -238,13 +238,7 @@ If the environment is already installed, prefer:
 .\run_gemma4_lab.ps1
 ```
 
-This script is the correct relaunch entry point.
-
-It is safer than launching `uvicorn` manually because it also:
-
-- rebuilds the frontend
-- stops a previous process on port `8000`
-- kills stale `llama-server.exe` processes from this workspace
+The script checks port `8000` first and only launches the server after a successful frontend build. If the old lab is still running, stop it with Ctrl+C in its original terminal. A port conflict leaves the existing listener untouched. To install alongside a running server, use `-InstallOnly` with the bootstrap script.
 
 ## Health Check After Install
 
@@ -353,9 +347,13 @@ If the user only wants the app running quickly, do not force every model downloa
 
 ## Memory And Process Notes
 
-This repo already contains fixes for stale `llama.cpp` processes.
+The model servers use loopback ports `8011` for llama.cpp and `8012` for WSL vLLM by default. Change the latter with `GEMMA4_VLLM_PORT`. On a conflict, identify the existing listener and close it only if it belongs to your previous run.
 
-Still, when debugging load issues, always check:
+The lab retains the handle of its own llama.cpp server. Each WSL runtime or guarded benchmark launches in a separate process group with a supervisor. Closing the parent pipe requests termination of that group, including on a failed launch. Normal FastAPI shutdown releases both tracked runtimes.
+
+Run `python -m unittest discover -s tests` from the repository root to check lifecycle helpers without downloading weights or using a GPU. The two Linux supervisor integration tests run inside WSL or another POSIX environment.
+
+When debugging load issues, check the following resources.
 
 - RAM usage
 - VRAM usage

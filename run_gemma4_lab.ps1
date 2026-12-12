@@ -5,42 +5,24 @@ Push-Location $root
 try {
     $connections = Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue
     if ($connections) {
-        foreach ($processId in ($connections | Select-Object -ExpandProperty OwningProcess -Unique)) {
-            try {
-                Stop-Process -Id $processId -Force -ErrorAction Stop
-            }
-            catch {
-            }
-        }
-    }
-
-    $llamaBin = Join-Path $root "tools\\llama.cpp\\bin\\llama-server.exe"
-    $llamaProcesses = Get-CimInstance Win32_Process -Filter "name = 'llama-server.exe'" -ErrorAction SilentlyContinue
-    if ($llamaProcesses) {
-        foreach ($process in $llamaProcesses) {
-            $commandLine = [string]$process.CommandLine
-            if (-not $commandLine) {
-                continue
-            }
-            if ($commandLine -like "*$llamaBin*" -or $commandLine -like "*--port 8011*") {
-                try {
-                    Stop-Process -Id $process.ProcessId -Force -ErrorAction Stop
-                }
-                catch {
-                }
-            }
-        }
+        throw "Port 8000 is in use. Close the other server before launching Gemma 4 Lab."
     }
 
     Push-Location (Join-Path $root "web")
     try {
-        npm run build
+        & npm run build
+        if ($LASTEXITCODE -ne 0) {
+            throw "Frontend build failed. The backend has not been started."
+        }
     }
     finally {
         Pop-Location
     }
 
     .\.venv\Scripts\python.exe -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
+    if ($LASTEXITCODE -ne 0) {
+        throw "Gemma 4 Lab exited with code $LASTEXITCODE."
+    }
 }
 finally {
     Pop-Location
