@@ -12,8 +12,7 @@ import time
 import wave
 from datetime import datetime
 from pathlib import Path
-
-import requests
+from xml.sax.saxutils import escape
 
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
@@ -81,42 +80,56 @@ def req(session, method, url, timeout, **kwargs):
 
 def ensure_loaded(session, base_url, model_key, quantization_key, load_timeout):
     started = time.perf_counter()
-    response, payload = req(
-        session,
-        "POST",
-        f"{base_url}/api/v1/models/load",
-        load_timeout,
-        json={"model_key": model_key, "quantization_key": quantization_key},
-    )
-    if response.status_code not in {200, 202}:
-        return {
-            "ok": False,
-            "status_code": response.status_code,
-            "error": payload.get("detail") or payload.get("message") or str(payload),
-            "load_seconds": round(time.perf_counter() - started, 3),
-        }
-    state = payload.get("load_state") or {}
-    deadline = time.time() + load_timeout
-    while time.time() < deadline:
-        if state.get("status") in {"loaded", "failed", "idle"}:
-            break
-        time.sleep(1.5)
-        _, status_payload = req(session, "GET", f"{base_url}/api/v1/models/load-status", 60)
-        state = status_payload.get("load_state") or {}
-    current_model = None
-    if state.get("status") == "loaded":
-        _, current_payload = req(session, "GET", f"{base_url}/api/v1/models/current", 60)
-        current_model = current_payload.get("current_model")
+    deadline = started + load_timeout
+    status_code = None
+
+    def load_request(method, path, **kwargs):
+        nonlocal status_code
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            raise TimeoutError("Model load timed out.")
+        response, payload = req(session, method, f"{base_url}/api/v1/models/{path}", remaining, **kwargs)
+        status_code = response.status_code
+        if time.perf_counter() > deadline:
+            raise TimeoutError("Model load timed out.")
+        if not isinstance(payload, dict) or status_code not in {200, 202}:
+            detail = payload.get("detail") if isinstance(payload, dict) else None
+            raise RuntimeError(detail or f"Invalid model response (HTTP {status_code}).")
+        key = "current_model" if path == "current" else "load_state"
+        if not isinstance(payload.get(key), dict):
+            raise RuntimeError(f"Missing or invalid {key}.")
+        if key == "load_state" and not isinstance(payload[key].get("status"), str):
+            raise RuntimeError("Missing or invalid model load status.")
+        return payload
+
+    state = {}
+    current = None
+    error = None
+    try:
+        payload = load_request("POST", "load", json={"model_key": model_key, "quantization_key": quantization_key})
+        state = payload.get("load_state") or {}
+        while state.get("status") not in {"loaded", "failed", "idle"}:
+            if not state.get("status"):
+                raise RuntimeError("Missing model load status.")
+            time.sleep(min(1.5, max(0, deadline - time.perf_counter())))
+            state = load_request("GET", "load-status").get("load_state") or {}
+        if state.get("status") != "loaded":
+            raise RuntimeError(state.get("error") or state.get("message") or "Model did not load.")
+        current = load_request("GET", "current").get("current_model") or {}
+        if (current.get("model_key"), current.get("quantization_key")) != (model_key, quantization_key):
+            raise RuntimeError("Loaded model or quantization differs from the requested configuration.")
+    except (OSError, RuntimeError) as exc:
+        error = str(exc) or type(exc).__name__
     return {
-        "ok": state.get("status") == "loaded",
-        "status_code": response.status_code,
-        "error": state.get("error"),
-        "message": state.get("message") or payload.get("message"),
+        "ok": error is None,
+        "status_code": status_code,
+        "error": error,
+        "message": state.get("message"),
         "load_state": state,
         "load_seconds": round(time.perf_counter() - started, 3),
-        "current_model": current_model,
-        "runtime_family": (current_model or {}).get("runtime_family"),
-        "runtime_capabilities": (current_model or {}).get("runtime_capabilities"),
+        "current_model": current,
+        "runtime_family": (current or {}).get("runtime_family"),
+        "runtime_capabilities": (current or {}).get("runtime_capabilities"),
     }
 
 
@@ -124,7 +137,8 @@ def stream_completion(session, base_url, model_id, prompt, max_tokens, timeout):
     start = time.perf_counter()
     request_id = None
     ttft = None
-    output = ""
+    chunks = []
+    complete = False
     finish_reason = None
     prompt_tokens = None
     completion_tokens = None
@@ -141,16 +155,20 @@ def stream_completion(session, base_url, model_id, prompt, max_tokens, timeout):
         stream=True,
     ) as response:
         response.raise_for_status()
-        for raw in response.iter_lines(decode_unicode=True):
-            if not raw or not raw.startswith("data: "):
+        for raw in response.iter_lines():
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            if not raw or not raw.startswith("data:"):
                 continue
-            body = raw[6:]
+            body = raw[5:].strip()
             if body == "[DONE]":
+                complete = True
                 break
             payload = json.loads(body)
             request_id = payload.get("request_id") or request_id
             if payload.get("error"):
-                raise RuntimeError(payload["error"].get("message") or str(payload["error"]))
+                error = payload["error"]
+                raise RuntimeError(error.get("message", str(error)) if isinstance(error, dict) else str(error))
             choices = payload.get("choices") or []
             if choices:
                 choice = choices[0]
@@ -159,13 +177,16 @@ def stream_completion(session, base_url, model_id, prompt, max_tokens, timeout):
                 if text:
                     if ttft is None:
                         ttft = round(time.perf_counter() - start, 3)
-                    output += text
+                    chunks.append(text)
                 if choice.get("finish_reason") is not None:
                     finish_reason = choice.get("finish_reason")
             usage = payload.get("usage") or {}
             if usage:
                 prompt_tokens = usage.get("prompt_tokens", prompt_tokens)
                 completion_tokens = usage.get("completion_tokens", completion_tokens)
+    output = "".join(chunks)
+    if not complete or not output.strip():
+        raise RuntimeError("Missing [DONE] marker or empty text completion.")
     return {
         "ok": True,
         "request_id": request_id,
@@ -180,12 +201,20 @@ def stream_completion(session, base_url, model_id, prompt, max_tokens, timeout):
 
 
 def run_parallel(session_factory, base_url, model_id, concurrent_requests, timeout):
-    barrier = threading.Barrier(concurrent_requests)
+    batch_start = None
+    finished = []
+
+    def start_batch():
+        nonlocal batch_start
+        batch_start = time.perf_counter()
+
+    barrier = threading.Barrier(concurrent_requests, action=start_batch, timeout=timeout)
     results = [None] * concurrent_requests
 
     def worker(index):
-        session = session_factory()
+        session = None
         try:
+            session = session_factory()
             barrier.wait()
             started = time.perf_counter()
             response = session.post(
@@ -204,16 +233,21 @@ def run_parallel(session_factory, base_url, model_id, concurrent_requests, timeo
                 timeout=timeout,
             )
             payload = response.json()
-            content = (payload.get("choices", [{}])[0].get("message", {}) or {}).get("content", "")
+            choices = payload.get("choices") or []
+            content = (choices[0].get("message") or {}).get("content") if choices else None
+            valid = response.ok and not payload.get("error") and isinstance(content, str) and bool(content.strip())
             results[index] = {
-                "ok": response.ok,
-                "latency_seconds": round(time.perf_counter() - started, 3),
-                "response_chars": len(content),
+                "ok": valid,
+                "latency_seconds": time.perf_counter() - started if valid else None,
+                "response_chars": len(content) if valid else 0,
                 "status_code": response.status_code,
                 "request_id": payload.get("request_id"),
-                "error": payload.get("detail"),
+                "error": None if valid else payload.get("detail") or payload.get("error") or "Missing text completion.",
             }
         except Exception as exc:
+            if session is None:
+                # A session failed to open. Release peers before they send anything.
+                barrier.abort()
             results[index] = {
                 "ok": False,
                 "latency_seconds": None,
@@ -223,28 +257,44 @@ def run_parallel(session_factory, base_url, model_id, concurrent_requests, timeo
                 "error": repr(exc),
             }
         finally:
-            session.close()
+            finished.append(time.perf_counter())
+            if session is not None:
+                session.close()
 
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(concurrent_requests)]
-    batch_start = time.perf_counter()
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    latencies = [item["latency_seconds"] for item in results if item and item["latency_seconds"] is not None]
+    valid = all(item and item["ok"] for item in results)
+    latencies = [item["latency_seconds"] for item in results] if valid else []
     return {
         "concurrent_requests": concurrent_requests,
-        "ok": all(item and item["ok"] for item in results),
-        "makespan_seconds": round(time.perf_counter() - batch_start, 3),
+        "ok": valid,
+        "makespan_seconds": round(max(finished) - batch_start, 6) if valid else None,
         "avg_latency_seconds": round(statistics.mean(latencies), 3) if latencies else None,
         "max_latency_seconds": round(max(latencies), 3) if latencies else None,
         "results": results,
     }
 
 
+def parallel_row(label, batch, baseline):
+    effective = None
+    if batch["ok"] and baseline["ok"] and baseline["makespan_seconds"] and batch["makespan_seconds"]:
+        effective = round(baseline["makespan_seconds"] * batch["concurrent_requests"] / batch["makespan_seconds"], 2)
+    return {
+        "label": label,
+        **batch,
+        "successful_requests": sum(int(request["ok"]) for request in batch["results"]),
+        "effective_parallelism": effective,
+    }
+
+
 def model_color(label):
     palette = ["#88adff", "#4fd1c5", "#fab0ff", "#ffb86c", "#ff8a8a", "#c3e88d", "#82aaff", "#ffd866", "#a6accd"]
-    return palette[abs(hash(label)) % len(palette)]
+    # Python randomizes string hashes per process. Keep a model's color across reports.
+    index = next((i for i, (_, _, name) in enumerate(MODELS) if name == label), len(MODELS))
+    return palette[index % len(palette)]
 
 
 def build_latency_svg(results, output_path, *, exclude_31b=False):
@@ -271,8 +321,8 @@ def build_latency_svg(results, output_path, *, exclude_31b=False):
     width, height = 1200, 760
     ml, mr, mt, mb = 90, 320, 90, 90
     pw, ph = width - ml - mr, height - mt - mb
-    max_input = max(row["input_chars"] for row in rows)
-    max_latency = max(row["total_seconds"] for row in rows)
+    max_input = max(row["input_chars"] for row in rows) or 1
+    max_latency = max(row["total_seconds"] for row in rows) or 0.001
     sx = lambda value: ml + (value / max_input) * pw
     sy = lambda value: mt + ph - (value / max_latency) * ph
     labels = []
@@ -326,20 +376,23 @@ def build_latency_svg(results, output_path, *, exclude_31b=False):
         color = model_color(label)
         svg.append(f"<line x1='{width-282}' y1='{y}' x2='{width-258}' y2='{y}' stroke='{color}' stroke-width='3' stroke-linecap='round' />")
         svg.append(f"<circle cx='{width-270}' cy='{y}' r='4.5' fill='{color}' stroke='#f6f8ff' stroke-width='1.1' />")
-        svg.append(f"<text class='text' x='{width-245}' y='{y+4}'>{label}</text>")
+        svg.append(f"<text class='text' x='{width-245}' y='{y+4}'>{escape(label)}</text>")
     svg.append("</svg>")
     output_path.write_text("\n".join(svg), encoding="utf-8")
 
 
 def build_parallel_svg(rows, output_path):
-    rows = [row for row in rows if row.get("concurrent_requests")]
+    rows = [
+        row for row in rows
+        if row.get("concurrent_requests") and row.get("ok", True) and row.get("makespan_seconds") is not None
+    ]
     if not rows:
         output_path.write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf-8")
         return
     width, height = 1200, 620
     ml, mr, mt, mb = 90, 120, 90, 90
     pw, ph = width - ml - mr, height - mt - mb
-    max_value = max(row["makespan_seconds"] for row in rows if row.get("makespan_seconds") is not None)
+    max_value = max(row["makespan_seconds"] for row in rows) or 0.001
     models = []
     for row in rows:
         if row["label"] not in models:
@@ -377,13 +430,15 @@ def build_parallel_svg(rows, output_path):
     for idx, model in enumerate(models):
         y = mt + 24 + idx * 24
         svg.append(f"<circle cx='{width-260}' cy='{y}' r='7' fill='{model_color(model)}' />")
-        svg.append(f"<text class='text' x='{width-245}' y='{y+4}'>{model}</text>")
+        svg.append(f"<text class='text' x='{width-245}' y='{y+4}'>{escape(model)}</text>")
     svg.append("</svg>")
     output_path.write_text("\n".join(svg), encoding="utf-8")
 
 
 def build_audio_probe(session, base_url):
-    ensure_loaded(session, base_url, "e2b", "sfp8", 300)
+    loaded = ensure_loaded(session, base_url, "e2b", "sfp8", 300)
+    if not loaded["ok"]:
+        return {"status_code": None, "detail": f"Skipped after load failure: {loaded.get('error')}"}
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav_file:
         wav_file.setnchannels(1)
@@ -411,24 +466,22 @@ def build_audio_probe(session, base_url):
             "temperature": 0,
         },
     )
-    return {
-        "status_code": response.status_code,
-        "detail": payload.get("detail") or payload.get("message") or str(payload),
-    }
+    detail = (payload.get("detail") or payload.get("message")) if isinstance(payload, dict) else None
+    return {"status_code": response.status_code, "detail": detail or str(payload)}
 
 
 def build_report(results, parallel_results, audio_probe, bubble_svg_path, parallel_svg_path, bubble_zoom_svg_path=None):
     passed = [item for item in results if item.get("load", {}).get("ok")]
     failed = [item for item in results if not item.get("load", {}).get("ok")]
+    probe_status = f"HTTP {audio_probe['status_code']}" if audio_probe["status_code"] else "no response"
     lines = [
         "# API Load Test",
         "",
         f"Generated on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}.",
         "",
-        "## Why audio is rejected on the current quantized runtime",
+        "## Audio compatibility probe",
         "",
-        f"- Probe result on `e2b:sfp8`: HTTP `{audio_probe['status_code']}` with `{audio_probe['detail']}`.",
-        "- In this app, the quantized `llama.cpp` path explicitly rejects audio input before inference. Image is wired through; audio is not on that runtime path.",
+        f"- Probe result on `e2b:sfp8` ({probe_status}): `{audio_probe['detail']}`.",
         "",
         "## Load results",
         "",
@@ -472,21 +525,19 @@ def build_report(results, parallel_results, audio_probe, bubble_svg_path, parall
             "",
             "## Parallel request test",
             "",
-            "| Model | Concurrent requests | Makespan (s) | Avg latency (s) | Max latency (s) | Effective parallelism |",
+            "| Model | Successful / requested | Makespan (s) | Avg latency (s) | Max latency (s) | Effective parallelism |",
             "| --- | ---: | ---: | ---: | ---: | ---: |",
         ]
         for item in parallel_results:
-            lines.append(
-                f"| {item['label']} | {item['concurrent_requests']} | {item['makespan_seconds']} | "
-                f"{item.get('avg_latency_seconds') or '-'} | {item.get('max_latency_seconds') or '-'} | "
-                f"{item.get('effective_parallelism') or '-'} |"
-            )
+            count = item["concurrent_requests"]
+            values = [item.get(key) for key in ("makespan_seconds", "avg_latency_seconds", "max_latency_seconds", "effective_parallelism")]
+            metrics = " | ".join(str(value) if value is not None else "-" for value in values)
+            lines.append(f"| {item['label']} | {item.get('successful_requests', count)} / {count} | {metrics} |")
         lines += [
             "",
             f"![Parallel request makespan chart]({parallel_svg_path.name})",
             "",
-            "- The current backend uses one inference queue, so practical parallel inference stays close to 1 active request at a time.",
-            "- Health, monitoring, and request-status routes remain callable while the queue is busy.",
+            "- Failed batches are excluded from the chart. Effective parallelism requires a valid single-request baseline.",
         ]
     if failed:
         lines += ["", "## KO", ""]
@@ -497,6 +548,8 @@ def build_report(results, parallel_results, audio_probe, bubble_svg_path, parall
 
 
 def main():
+    import requests
+
     args = parse_args()
     base_url = args.base_url.rstrip("/")
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -560,14 +613,16 @@ def main():
         if not load.get("ok"):
             continue
         baseline = run_parallel(requests.Session, base_url, f"{model_key}:{quantization_key}", 1, args.request_timeout)
-        parallel_results.append({"label": label, "concurrent_requests": 1, "makespan_seconds": baseline["makespan_seconds"], "avg_latency_seconds": baseline["avg_latency_seconds"], "max_latency_seconds": baseline["max_latency_seconds"], "effective_parallelism": 1.0})
+        parallel_results.append(parallel_row(label, baseline, baseline))
         for concurrent_requests in (2, 4):
             batch = run_parallel(requests.Session, base_url, f"{model_key}:{quantization_key}", concurrent_requests, args.request_timeout)
-            effective = None
-            if baseline["makespan_seconds"] and batch["makespan_seconds"]:
-                effective = round((baseline["makespan_seconds"] * concurrent_requests) / batch["makespan_seconds"], 2)
-            parallel_results.append({"label": label, "concurrent_requests": concurrent_requests, "makespan_seconds": batch["makespan_seconds"], "avg_latency_seconds": batch["avg_latency_seconds"], "max_latency_seconds": batch["max_latency_seconds"], "effective_parallelism": effective})
-    audio_probe = build_audio_probe(session, base_url)
+            parallel_results.append(parallel_row(label, batch, baseline))
+    try:
+        audio_probe = build_audio_probe(session, base_url)
+    except requests.RequestException as exc:
+        audio_probe = {"status_code": None, "detail": str(exc)}
+    finally:
+        session.close()
     build_latency_svg(results, bubble_svg_path)
     build_latency_svg(results, bubble_zoom_svg_path, exclude_31b=True)
     build_parallel_svg(parallel_results, parallel_svg_path)
@@ -598,12 +653,15 @@ def main():
     )
     for src_name, dst_name in [
         (json_path, RESULTS_DIR / "gemma4-api-loadtest-latest.json"),
-        (md_path, RESULTS_DIR / "gemma4-api-loadtest-latest.md"),
         (bubble_svg_path, RESULTS_DIR / "gemma4-api-loadtest-latency-latest.svg"),
         (bubble_zoom_svg_path, RESULTS_DIR / "gemma4-api-loadtest-latency-no-31b-latest.svg"),
         (parallel_svg_path, RESULTS_DIR / "gemma4-api-loadtest-parallel-latest.svg"),
     ]:
         dst_name.write_text(src_name.read_text(encoding="utf-8"), encoding="utf-8")
+    (RESULTS_DIR / "gemma4-api-loadtest-latest.md").write_text(
+        md_path.read_text(encoding="utf-8").replace(f"-{timestamp}.svg)", "-latest.svg)"),
+        encoding="utf-8",
+    )
     print(f"\\nWrote {json_path}")
     print(f"Wrote {md_path}")
     print(f"Wrote {bubble_svg_path}")

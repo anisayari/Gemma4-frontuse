@@ -2,12 +2,17 @@ import { startTransition, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkBreaks from 'remark-breaks'
 import remarkGfm from 'remark-gfm'
+import {
+  createInitialWorkspace,
+  createThread,
+  persistWorkspace,
+  serializeHistoryMessages,
+} from './workspace.js'
 import './App.css'
 
 const DEFAULT_MODEL_KEY = 'e4b'
 const DEFAULT_QUANTIZATION_KEY = 'bf16'
 const DEFAULT_MAX_NEW_TOKENS = 512
-const WORKSPACE_STORAGE_KEY = 'gemma4-lab-workspace-v1'
 const DEFAULT_SYSTEM_PROMPT =
   'You are Gemma 4 running locally on a workstation. Be concise, technical, and explicit about what can be inferred from the provided media.'
 const CONTINUATION_PROMPT =
@@ -553,107 +558,6 @@ function normalizeGeneratedTitle(rawTitle, fallbackTitle) {
   return words.length > 64 ? `${words.slice(0, 64).trimEnd()}...` : words
 }
 
-function createThread(title) {
-  const now = Date.now()
-  return {
-    id: crypto.randomUUID(),
-    title,
-    createdAt: now,
-    updatedAt: now,
-    messages: [],
-  }
-}
-
-function normalizeStoredMessage(message) {
-  if (!message || typeof message !== 'object') {
-    return null
-  }
-
-  return {
-    ...message,
-    streamingState:
-      message.streamingState === 'waiting' || message.streamingState === 'streaming'
-        ? 'done'
-        : message.streamingState,
-  }
-}
-
-function restoreWorkspace() {
-  if (typeof window === 'undefined') {
-    return null
-  }
-
-  try {
-    const raw = window.localStorage.getItem(WORKSPACE_STORAGE_KEY)
-    if (!raw) {
-      return null
-    }
-
-    const parsed = JSON.parse(raw)
-    const restoredThreads = Array.isArray(parsed?.threads)
-      ? parsed.threads
-          .map((thread) => {
-            if (!thread || typeof thread !== 'object' || !thread.id) {
-              return null
-            }
-
-            const restoredMessages = Array.isArray(thread.messages)
-              ? thread.messages.map(normalizeStoredMessage).filter(Boolean)
-              : []
-
-            return {
-              ...thread,
-              title: typeof thread.title === 'string' && thread.title.trim() ? thread.title : 'New Chat',
-              updatedAt: Number(thread.updatedAt) || Date.now(),
-              createdAt: Number(thread.createdAt) || Date.now(),
-              messages: restoredMessages,
-            }
-          })
-          .filter(Boolean)
-      : []
-
-    if (restoredThreads.length === 0) {
-      return null
-    }
-
-    const activeThreadId = restoredThreads.some((thread) => thread.id === parsed?.activeThreadId)
-      ? parsed.activeThreadId
-      : restoredThreads[0].id
-
-    return {
-      threads: restoredThreads,
-      activeThreadId,
-    }
-  } catch {
-    return null
-  }
-}
-
-function createInitialWorkspace() {
-  const restoredWorkspace = restoreWorkspace()
-  if (restoredWorkspace) {
-    return restoredWorkspace
-  }
-
-  const firstThread = createThread('New Chat')
-  return {
-    threads: [firstThread],
-    activeThreadId: firstThread.id,
-  }
-}
-
-function persistWorkspace(workspace) {
-  if (typeof window === 'undefined') {
-    return
-  }
-
-  try {
-    window.localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(workspace))
-  } catch {
-    // Best-effort persistence only.
-  }
-}
-
 function updateThreadInList(currentThreads, threadId, updater) {
   const nextThreads = []
   let updatedThread = null
@@ -745,6 +649,10 @@ function getThreadSubtitle(thread) {
     return 'Streaming reply...'
   }
 
+  if (latestMessage.streamingState === 'error') {
+    return 'Reply interrupted'
+  }
+
   if (latestMessage.role === 'assistant' && latestMessage.meta) {
     return `${latestMessage.meta.active_model?.label || 'Gemma 4'} / ${
       latestMessage.meta.active_quantization?.label || 'BF16'
@@ -796,13 +704,6 @@ function getAssistantChips(message) {
   }
 
   return chips
-}
-
-function serializeHistoryMessages(messageList) {
-  return messageList.slice(-8).map((message) => ({
-    role: message.role,
-    content: message.content,
-  }))
 }
 
 function shouldContinuePayload(payload) {
@@ -872,7 +773,9 @@ function getLoadStatusLabel(loadState, health) {
 }
 
 function App() {
-  const initialWorkspaceRef = useRef(createInitialWorkspace())
+  const [initialWorkspace] = useState(createInitialWorkspace)
+  const lastSaved = useRef(initialWorkspace.raw)
+  const [saveFailed, setSaveFailed] = useState(initialWorkspace.readFailed)
   const imageInputRef = useRef(null)
   const audioInputRef = useRef(null)
   const logRef = useRef(null)
@@ -881,6 +784,7 @@ function App() {
   const liveStageRef = useRef(null)
   const liveVideoRef = useRef(null)
   const liveStreamRef = useRef(null)
+  const liveSessionRef = useRef({ opening: false })
   const liveAudioContextRef = useRef(null)
   const liveAudioSourceRef = useRef(null)
   const liveAudioProcessorRef = useRef(null)
@@ -889,9 +793,9 @@ function App() {
   const liveAudioLengthRef = useRef(0)
   const playbackAudioRef = useRef(null)
 
-  const [threads, setThreads] = useState(initialWorkspaceRef.current.threads)
+  const [threads, setThreads] = useState(initialWorkspace.threads)
   const [activeThreadId, setActiveThreadId] = useState(
-    initialWorkspaceRef.current.activeThreadId,
+    initialWorkspace.activeThreadId,
   )
   const [models, setModels] = useState([])
   const [quantizations, setQuantizations] = useState([])
@@ -1077,8 +981,9 @@ function App() {
   const loadStatusMeta = loadTargetModel?.label
     ? `${loadTargetModel.label} | ${loadTargetQuantization?.label || 'BF16'}`
     : `${selectedModel?.label || 'Gemma 4'} | ${selectedQuantization?.label || 'BF16'}`
-  const liveTranscriptStatus =
-    latestAssistantTurn?.streamingState === 'waiting'
+  const liveTranscriptStatus = latestAssistantTurn?.streamingState === 'error'
+    ? 'Interrupted'
+    : latestAssistantTurn?.streamingState === 'waiting'
       ? 'Preparing'
       : latestAssistantTurn?.streamingState === 'streaming'
         ? 'Streaming'
@@ -1086,7 +991,7 @@ function App() {
           ? 'Playing'
           : 'Ready'
   const liveTranscriptText =
-    latestAssistantTurn?.content ||
+    latestAssistantTurn?.content || latestAssistantTurn?.streamError ||
     (latestAssistantTurn?.streamingState === 'waiting'
       ? 'Gemma is preparing the first tokens...'
       : latestAssistantTurn?.streamingState === 'streaming'
@@ -1112,11 +1017,23 @@ function App() {
       : null
 
   useEffect(() => {
-    persistWorkspace({
-      threads,
-      activeThreadId,
-    })
-  }, [threads, activeThreadId])
+    let pending = true
+    function save() {
+      if (!pending) return
+      const workspace = { threads, activeThreadId, readFailed: initialWorkspace.readFailed }
+      pending = !persistWorkspace(workspace, lastSaved)
+      setSaveFailed(pending)
+    }
+
+    // Avoid serializing the entire history for every token. Flush on navigation, too.
+    const streaming = threads.some((thread) => thread.messages.at(-1)?.streamingState === 'streaming')
+    const timer = window.setTimeout(save, streaming ? 350 : 0)
+    window.addEventListener('pagehide', save)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('pagehide', save)
+    }
+  }, [threads, activeThreadId, initialWorkspace.readFailed])
 
   useEffect(() => {
     if (!imageFile) {
@@ -1377,8 +1294,10 @@ function App() {
   useEffect(() => {
     return () => {
       stopAudioPlayback(playbackAudioRef)
+      liveSessionRef.current = { opening: false }
       void teardownLiveRecorder()
       stopStreamTracks(liveStreamRef.current)
+      liveStreamRef.current = null
     }
   }, [])
 
@@ -1592,6 +1511,8 @@ function App() {
       return null
     }
 
+    const liveSession = liveSessionRef.current
+    const inLiveSession = () => mode === 'live' && liveSession === liveSessionRef.current
     const setBusy = mode === 'live' ? setIsLiveSubmitting : setIsSending
     setBusy(true)
     setError('')
@@ -1662,6 +1583,7 @@ function App() {
       formData.set('audio', audioAsset)
     }
 
+    let streamedText = ''
     try {
       const response = await fetch('/api/generate-stream', {
         method: 'POST',
@@ -1674,7 +1596,6 @@ function App() {
       }
 
       let streamError = ''
-      let streamedText = ''
       let finalPayload = null
 
       await readNdjsonStream(response, (event) => {
@@ -1708,7 +1629,7 @@ function App() {
             )
           })
 
-          if (mode === 'live') {
+          if (inLiveSession()) {
             setLiveStatus('Receiving live reply...')
           }
           return
@@ -1732,7 +1653,7 @@ function App() {
         throw new Error('Streaming ended before the final payload arrived.')
       }
 
-      if (mode === 'live' && finalPayload.tts_audio_error) {
+      if (inLiveSession() && finalPayload.tts_audio_error) {
         setLiveError(finalPayload.tts_audio_error)
       }
 
@@ -1752,9 +1673,9 @@ function App() {
         )
 
         if (clearComposer) {
-          setPrompt('')
-          setImageFile(null)
-          setAudioFile(null)
+          setPrompt((current) => current === prompt ? '' : current)
+          setImageFile((current) => current === imageAsset ? null : current)
+          setAudioFile((current) => current === audioAsset ? null : current)
         }
       })
 
@@ -1783,7 +1704,7 @@ function App() {
         })
       }
 
-      if (mode === 'live') {
+      if (inLiveSession()) {
         if (autoSpeak && finalPayload.tts_audio?.url) {
           const didSpeak = await playGeneratedAudio(
             finalPayload.tts_audio,
@@ -1803,7 +1724,7 @@ function App() {
             },
           )
 
-          if (!didSpeak) {
+          if (!didSpeak && inLiveSession()) {
             setLiveStatus('Live reply ready.')
           }
         } else {
@@ -1811,12 +1732,12 @@ function App() {
         }
       }
 
-      await refreshModelsAndHealth()
+      await refreshModelsAndHealth().catch((error) => setError(error.message))
       return assistantMessage
     } catch (submitError) {
       setError(submitError.message)
 
-      if (mode === 'live') {
+      if (inLiveSession()) {
         setLiveError(submitError.message)
         setLiveStatus('Live session ready.')
       }
@@ -1825,7 +1746,8 @@ function App() {
         setThreads((current) =>
           updateMessageInThread(current, threadId, pendingAssistantId, (message) => ({
             ...message,
-            content: submitError.message,
+            content: streamedText,
+            streamError: submitError.message,
             streamingState: 'error',
           })),
         )
@@ -1833,7 +1755,7 @@ function App() {
 
       return null
     } finally {
-      setBusy(false)
+      if (mode !== 'live' || inLiveSession()) setBusy(false)
     }
   }
 
@@ -1983,6 +1905,7 @@ function App() {
 
       const nextAssistantMessage = {
         ...existingMessage,
+        streamError: undefined,
         content: `${baseContent}${finalPayload.reply || streamedText}`,
         thought: mergeThought(existingMessage.thought, finalPayload.thought),
         meta: {
@@ -2020,15 +1943,15 @@ function App() {
         )
       }
 
-      await refreshModelsAndHealth()
+      await refreshModelsAndHealth().catch((error) => setError(error.message))
       return nextAssistantMessage
     } catch (continuationError) {
       setError(continuationError.message)
       startTransition(() => {
         setThreads((current) =>
-          updateMessageInThread(current, threadId, assistantMessageId, (message) => ({
-            ...message,
-            streamingState: 'done',
+          updateMessageInThread(current, threadId, assistantMessageId, () => ({
+            ...existingMessage,
+            streamError: continuationError.message,
           })),
         )
       })
@@ -2120,6 +2043,9 @@ function App() {
   }
 
   async function teardownLiveRecorder() {
+    const context = liveAudioContextRef.current
+    liveAudioContextRef.current = null
+    if (liveAudioProcessorRef.current) liveAudioProcessorRef.current.onaudioprocess = null
     try {
       liveAudioProcessorRef.current?.disconnect()
       liveAudioSourceRef.current?.disconnect()
@@ -2128,13 +2054,9 @@ function App() {
       liveAudioSourceRef.current = null
       liveAudioSinkRef.current = null
 
-      if (liveAudioContextRef.current) {
-        await liveAudioContextRef.current.close()
-      }
+      await context?.close()
     } catch {
       // Best-effort cleanup for browser audio graph.
-    } finally {
-      liveAudioContextRef.current = null
     }
   }
 
@@ -2146,25 +2068,11 @@ function App() {
       return false
     }
 
-    if (liveStreamRef.current) {
-      if (liveVideoRef.current) {
-        liveVideoRef.current.srcObject = liveStreamRef.current
-        await liveVideoRef.current.play().catch(() => {})
-      }
-
-      setIsLiveSessionActive(true)
-      setLiveStatus(
-        supportsNativeLiveAudio
-          ? 'Camera and microphone are live.'
-          : supportsLiveVision
-            ? 'Camera is live. This model accepts vision turns only.'
-            : 'Camera preview is live. Load a model with vision support to send live turns.',
-      )
-      return true
-    }
-
+    const session = liveSessionRef.current
+    if (session.opening) return false
+    session.opening = true
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      const stream = liveStreamRef.current || await navigator.mediaDevices.getUserMedia({
         video: {
           width: { ideal: 1280 },
           height: { ideal: 720 },
@@ -2173,6 +2081,11 @@ function App() {
         audio: supportsNativeLiveAudio,
       })
 
+      // A permission prompt can outlive the view that requested access.
+      if (session !== liveSessionRef.current) {
+        stopStreamTracks(stream)
+        return false
+      }
       liveStreamRef.current = stream
 
       if (liveVideoRef.current) {
@@ -2182,6 +2095,7 @@ function App() {
         await liveVideoRef.current.play().catch(() => {})
       }
 
+      if (session !== liveSessionRef.current) return false
       setIsLiveSessionActive(true)
       setLiveStatus(
         supportsNativeLiveAudio
@@ -2192,21 +2106,22 @@ function App() {
       )
       return true
     } catch (sessionError) {
+      if (session !== liveSessionRef.current) return false
+      stopStreamTracks(liveStreamRef.current)
+      liveStreamRef.current = null
       setLiveError(
         sessionError.message || 'Unable to access the local camera or microphone.',
       )
       setIsLiveSessionActive(false)
       return false
+    } finally {
+      session.opening = false
     }
   }
 
-  async function stopLiveSession() {
-    if (isLiveRecording) {
-      await stopLiveRecording({ submit: false })
-    } else {
-      await teardownLiveRecorder()
-    }
-
+  function stopLiveSession() {
+    liveSessionRef.current = { opening: false }
+    void teardownLiveRecorder()
     stopStreamTracks(liveStreamRef.current)
     liveStreamRef.current = null
 
@@ -2216,7 +2131,7 @@ function App() {
     }
 
     if (document.fullscreenElement) {
-      await document.exitFullscreen().catch(() => {})
+      void document.exitFullscreen().catch(() => {})
     }
 
     stopAudioPlayback(playbackAudioRef)
@@ -2240,8 +2155,9 @@ function App() {
       return
     }
 
+    const session = liveSessionRef.current
     const ready = await startLiveSession()
-    if (!ready) {
+    if (!ready || session !== liveSessionRef.current) {
       return
     }
 
@@ -2249,6 +2165,7 @@ function App() {
 
     try {
       const imageCapture = await captureVideoFrame(liveVideoRef.current)
+      if (session !== liveSessionRef.current) return
       const assistantMessage = await runTurn({
         promptText: livePrompt.trim() || 'Describe the current camera frame.',
         imageAsset: imageCapture,
@@ -2258,10 +2175,11 @@ function App() {
         mode: 'live',
       })
 
-      if (!assistantMessage) {
+      if (!assistantMessage && session === liveSessionRef.current) {
         setLiveStatus('Live reply ready.')
       }
     } catch (captureError) {
+      if (session !== liveSessionRef.current) return
       setLiveError(captureError.message)
       setLiveStatus('Live session ready.')
     }
@@ -2286,8 +2204,9 @@ function App() {
       setIsLiveSessionActive(false)
     }
 
+    const session = liveSessionRef.current
     const ready = await startLiveSession()
-    if (!ready) {
+    if (!ready || session !== liveSessionRef.current) {
       return
     }
 
@@ -2302,10 +2221,12 @@ function App() {
 
     try {
       await teardownLiveRecorder()
+      if (session !== liveSessionRef.current) return
       liveAudioChunksRef.current = []
       liveAudioLengthRef.current = 0
 
       const audioContext = new AudioContextClass()
+      liveAudioContextRef.current = audioContext
       const sourceNode = audioContext.createMediaStreamSource(liveStreamRef.current)
       const processorNode = audioContext.createScriptProcessor(4096, 1, 1)
       const sinkNode = audioContext.createGain()
@@ -2321,35 +2242,32 @@ function App() {
       processorNode.connect(sinkNode)
       sinkNode.connect(audioContext.destination)
 
-      if (audioContext.state === 'suspended') {
-        await audioContext.resume()
-      }
-
-      liveAudioContextRef.current = audioContext
       liveAudioSourceRef.current = sourceNode
       liveAudioProcessorRef.current = processorNode
       liveAudioSinkRef.current = sinkNode
 
+      if (audioContext.state === 'suspended') {
+        await audioContext.resume()
+      }
+      if (session !== liveSessionRef.current) return
       setIsLiveRecording(true)
       setLiveStatus('Recording live microphone turn...')
     } catch (recordError) {
+      if (session !== liveSessionRef.current) return
       await teardownLiveRecorder()
+      if (session !== liveSessionRef.current) return
       setLiveError(recordError.message || 'Unable to start live audio capture.')
     }
   }
 
-  async function stopLiveRecording({ submit = true } = {}) {
+  async function stopLiveRecording() {
+    const session = liveSessionRef.current
     const sampleRate = liveAudioContextRef.current?.sampleRate || 16000
 
     setIsLiveRecording(false)
     await teardownLiveRecorder()
 
-    if (!submit) {
-      liveAudioChunksRef.current = []
-      liveAudioLengthRef.current = 0
-      setLiveStatus(isLiveSessionActive ? 'Live session ready.' : 'Live mode idle.')
-      return
-    }
+    if (session !== liveSessionRef.current) return
 
     if (liveAudioLengthRef.current === 0) {
       setLiveError('No microphone audio was captured for this turn.')
@@ -2363,9 +2281,11 @@ function App() {
     try {
       imageCapture = await captureVideoFrame(liveVideoRef.current)
     } catch (captureError) {
+      if (session !== liveSessionRef.current) return
       setLiveError(captureError.message)
     }
 
+    if (session !== liveSessionRef.current) return
     const mergedSamples = mergeAudioSamples(
       liveAudioChunksRef.current,
       liveAudioLengthRef.current,
@@ -2388,7 +2308,7 @@ function App() {
       mode: 'live',
     })
 
-    if (!assistantMessage) {
+    if (!assistantMessage && session === liveSessionRef.current) {
       setLiveStatus('Live reply ready.')
     }
   }
@@ -2422,9 +2342,9 @@ function App() {
     await startLiveSession()
   }
 
-  async function handleLeaveLiveMode() {
-    await stopLiveSession()
-    setViewMode('text')
+  function handleLeaveLiveMode(nextView = 'text') {
+    if (viewMode === 'live') stopLiveSession()
+    setViewMode(nextView)
   }
 
   function handleStopSpeaking() {
@@ -2573,7 +2493,7 @@ function App() {
           <button
             className="utility-link"
             type="button"
-            onClick={() => setViewMode('monitoring')}
+            onClick={() => handleLeaveLiveMode('monitoring')}
           >
             <span className="material-symbols-outlined">monitoring</span>
             <span>Monitoring</span>
@@ -2621,20 +2541,14 @@ function App() {
           </div>
 
           <div className="topbar-actions">
-            <div className="mode-switch" role="tablist" aria-label="Interface mode">
+            <div className="mode-switch" role="group" aria-label="Interface mode">
               <button
                 className={`mode-switch-button ${
                   viewMode === 'text' ? 'is-active' : ''
                 }`}
                 type="button"
-                onClick={async () => {
-                  if (viewMode === 'live') {
-                    await handleLeaveLiveMode()
-                    return
-                  }
-
-                  setViewMode('text')
-                }}
+                aria-pressed={viewMode === 'text'}
+                onClick={() => handleLeaveLiveMode()}
               >
                 <span className="material-symbols-outlined">chat</span>
                 <span>Text studio</span>
@@ -2645,6 +2559,7 @@ function App() {
                   viewMode === 'live' ? 'is-active' : ''
                 }`}
                 type="button"
+                aria-pressed={viewMode === 'live'}
                 onClick={handleEnterLiveMode}
               >
                 <span className="material-symbols-outlined">videocam</span>
@@ -2656,7 +2571,8 @@ function App() {
                   viewMode === 'monitoring' ? 'is-active' : ''
                 }`}
                 type="button"
-                onClick={() => setViewMode('monitoring')}
+                aria-pressed={viewMode === 'monitoring'}
+                onClick={() => handleLeaveLiveMode('monitoring')}
               >
                 <span className="material-symbols-outlined">monitoring</span>
                 <span>Monitoring</span>
@@ -2667,6 +2583,7 @@ function App() {
               <div className="model-picker" ref={modelPickerRef}>
                 <button
                   className="model-trigger"
+                  aria-expanded={isModelMenuOpen}
                   type="button"
                   onClick={() => {
                     setIsQuantizationMenuOpen(false)
@@ -2770,6 +2687,7 @@ function App() {
               <div className="model-picker" ref={quantizationPickerRef}>
                 <button
                   className="model-trigger"
+                  aria-expanded={isQuantizationMenuOpen}
                   type="button"
                   onClick={() => {
                     setIsModelMenuOpen(false)
@@ -2914,7 +2832,7 @@ function App() {
         {viewMode === 'text' ? (
           <>
         <section
-          className={`conversation-stage ${shouldShowLoadPanel ? 'has-load-progress' : ''}`}
+          className="conversation-stage"
         >
           {isSending ? <div className="stage-shimmer" /> : null}
 
@@ -3027,6 +2945,11 @@ function App() {
                         ) : null}
 
                         <div className="message-copy">
+                          {message.streamingState === 'error' || message.streamError ? (
+                            <span className="reply-error" role="alert">
+                              Reply interrupted. {message.streamError}
+                            </span>
+                          ) : null}
                           {message.role === 'assistant' &&
                           (message.streamingState === 'waiting' ||
                             message.streamingState === 'streaming') ? (
@@ -3170,6 +3093,7 @@ function App() {
               <label className="composer-field">
                 <textarea
                   className="composer-textarea"
+                  aria-label="Message Gemma 4"
                   value={prompt}
                   onChange={(event) => setPrompt(event.target.value)}
                   onKeyDown={handleComposerKeyDown}
@@ -3202,13 +3126,14 @@ function App() {
 
                 <button
                   className="send-button"
+                  aria-label="Send message"
                   type="submit"
                   disabled={isSending || !canSendTurns}
                 >
                   {isSending ? (
                     <span className="button-spinner" aria-hidden="true" />
                   ) : (
-                    <span className="material-symbols-outlined">arrow_upward</span>
+                    <span className="send-arrow" aria-hidden="true">↑</span>
                   )}
                 </button>
               </div>
@@ -3236,8 +3161,13 @@ function App() {
                 {modalityBadges.length > 0 ? modalityBadges.join(' + ') : 'text'} |{' '}
                 {activeThreadSubtitle}
               </span>
+              {saveFailed ? (
+                <strong role="alert">
+                  History could not be saved in this browser. Copy your work before leaving.
+                </strong>
+              ) : null}
               {error ? (
-                <strong>{error}</strong>
+                <strong role="alert">{error}</strong>
               ) : (
                 <span>Gemma 4 can make mistakes. Check important info.</span>
               )}
@@ -3247,7 +3177,7 @@ function App() {
           </>
         ) : viewMode === 'monitoring' ? (
           <section
-            className={`monitoring-stage ${shouldShowLoadPanel ? 'has-load-progress' : ''}`}
+            className="monitoring-stage"
           >
             <div className="monitoring-scroll">
               <section className="editorial-hero monitoring-hero">
@@ -3464,11 +3394,11 @@ function App() {
           </section>
         ) : (
           <section
-            className={`live-stage ${shouldShowLoadPanel ? 'has-load-progress' : ''}`}
+            className="live-stage"
             ref={liveStageRef}
           >
             {isLiveSubmitting || isLiveRecording ? (
-              <div className="stage-shimmer live-stage-shimmer" />
+              <div className="stage-shimmer" />
             ) : null}
 
             <div className="live-stage-inner">
@@ -3502,7 +3432,7 @@ function App() {
                       <button
                         className="ghost-action"
                         type="button"
-                        onClick={handleLeaveLiveMode}
+                        onClick={() => handleLeaveLiveMode()}
                       >
                         Back to text
                       </button>
@@ -3607,7 +3537,7 @@ function App() {
                     type="button"
                     onClick={
                       isLiveRecording
-                        ? () => stopLiveRecording({ submit: true })
+                        ? stopLiveRecording
                         : startLiveRecording
                     }
                     disabled={
@@ -3703,7 +3633,7 @@ function App() {
                             ) : null}
                           </div>
                           <p>
-                            {message.content ||
+                            {message.content || message.streamError ||
                               (message.role === 'assistant'
                                 ? 'Gemma is preparing the reply...'
                                 : '')}

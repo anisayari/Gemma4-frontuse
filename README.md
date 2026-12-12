@@ -167,6 +167,22 @@ xychart-beta
     bar [243.41, 285.29, 154.83, 191.27, 166.75, 184.50, 66.12, 7.80]
 ```
 
+## Offline checks and local history
+
+Run these checks at the repository root with Python 3.10+ and Node.js 22+.
+They use synthetic responses and disposable files. No model or GPU is required.
+
+```sh
+python -m unittest discover -s tests
+node --test web/tests/workspace.test.mjs
+```
+
+The browser saves conversations in local storage. A partial reply stays visible
+after an interrupted stream. Resend the message to try again. Interrupted turns
+and error details are excluded from the next model prompt. If the browser warns
+that a save failed, copy any unsaved text before reloading. Another open tab may
+have changed the history, or local storage may be full or unavailable.
+
 ## API load test
 
 The API load test exercises the real local HTTP server rather than raw model runners. It measures:
@@ -176,6 +192,12 @@ The API load test exercises the real local HTTP server rather than raw model run
 - total response latency
 - prompt length vs output length
 - effective parallelism under the current request queue
+
+New runs check that the requested model and precision were loaded. A valid stream
+must contain text and end with `[DONE]`. Parallel results record the success
+count for each batch. Only fully successful batches contribute timings, and
+speedup requires a successful single-request baseline. The JSON report includes
+individual failures for diagnosis. The linked snapshot predates these checks.
 
 Latest artifacts:
 
